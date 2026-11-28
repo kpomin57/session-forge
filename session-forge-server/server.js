@@ -61,13 +61,13 @@ app.post("/api/generate", perIpLimiter, (req, res, next) => {
         res.status(400).json({ error: err.message });
     }
 }, dailyCap, async (req, res) => {
-    const { form, monsters } = req.validated;
+    const { form, monsters, fixedMonsters } = req.validated;
 
     try {
         const message = await client.messages.create({
             model: "claude-sonnet-4-6",
             max_tokens: 8000,
-            messages: [{ role: "user", content: buildPrompt(form, monsters) }],
+            messages: [{ role: "user", content: buildPrompt(form, monsters, fixedMonsters) }],
         });
 
         if (message.stop_reason === "max_tokens") {

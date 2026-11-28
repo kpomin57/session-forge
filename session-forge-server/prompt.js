@@ -5,11 +5,12 @@ import {
 
 const MAX_MONSTERS = 8;
 const MAX_MONSTER_NAME = 80;
+const MAX_QUANTITY = 30;
 
 // Validates the request body and returns a clean copy, or throws an Error with a user-facing message.
 // Everything that ends up in the prompt passes through here, so the endpoint can't be used as a general Claude proxy.
 export function validateRequest(body) {
-    const { form, monsters } = body ?? {};
+    const { form, monsters, fixedMonsters } = body ?? {};
     if (!form || typeof form !== "object") throw new Error("form is required");
 
     const int = (v, min, max, name) => {
@@ -45,17 +46,26 @@ export function validateRequest(body) {
     const cleanMonsters = (monsters ?? []).slice(0, MAX_MONSTERS).map(m => {
         if (typeof m?.name !== "string" || !m.name.trim() || m.name.length > MAX_MONSTER_NAME) throw new Error("invalid monster name");
         const num = v => (Number.isFinite(v) && v >= 0 && v <= 1000 ? v : "?");
-        return { name: m.name.trim(), cr: num(m.cr), hp: num(m.hp), ac: num(m.ac) };
+        const quantity = m.quantity == null ? undefined : int(m.quantity, 1, MAX_QUANTITY, "monster quantity");
+        return { name: m.name.trim(), cr: num(m.cr), hp: num(m.hp), ac: num(m.ac), quantity };
     });
+    if (fixedMonsters != null && typeof fixedMonsters !== "boolean") throw new Error("fixedMonsters must be true or false");
+    // A DM-chosen roster must name every creature and how many.
+    const fixed = fixedMonsters === true;
+    if (fixed && (!cleanMonsters.length || cleanMonsters.some(m => m.quantity == null))) throw new Error("a fixed roster needs each monster and its quantity");
 
-    return { form: clean, monsters: cleanMonsters };
+    return { form: clean, monsters: cleanMonsters, fixedMonsters: fixed };
 }
 
-export function buildPrompt(form, monsters) {
+export function buildPrompt(form, monsters, fixedMonsters = false) {
     const xpBudget = computeXpBudget(form.partyLevel, form.difficulty, form.playerCount);
     const monsterList = monsters.length
-        ? "- " + monsters.map(m => `${m.name} (CR ${m.cr}, HP ${m.hp}, AC ${m.ac})`).join("\n- ")
+        ? "- " + monsters.map(m => `${fixedMonsters ? `${m.quantity} × ` : ""}${m.name} (CR ${m.cr}, HP ${m.hp}, AC ${m.ac})`).join("\n- ")
         : "No monsters available from API — create appropriate ones";
+    // The DM picked the roster: the encounter is written around it rather than choosing its own creatures.
+    const monsterHeading = fixedMonsters
+        ? "MONSTERS CHOSEN BY THE DM (build the encounter around exactly these creatures and quantities; do not add, remove or substitute any, and use these exact names):"
+        : "MONSTERS RETRIEVED FROM 5E API (use or adapt these):";
 
     return `You are an expert Dungeon Master and adventure designer preparing a D&D 5e (2024 rules compatible) session.
 
@@ -71,7 +81,7 @@ SESSION CONFIG:
 - Antagonist type: ${form.villainType}
 - DM Notes: ${form.notes || "None"}
 
-MONSTERS RETRIEVED FROM 5E API (use or adapt these):
+${monsterHeading}
 ${monsterList}
 
 Respond ONLY with a valid JSON object — no markdown, no commentary, no code fences:
