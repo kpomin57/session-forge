@@ -33,6 +33,12 @@ const DEFAULT_FORM = {
 
 // How many replaced sessions are kept so a forge, re-roll or clear can always be taken back.
 const MAX_HISTORY = 3;
+// Sessions the DM edited (text, names, quantities, swaps) are kept outside that limit until removed.
+const MAX_PINNED = 20;
+function trimHistory(h) {
+    let plain = 0, pinned = 0;
+    return h.filter(x => (x.edited ? ++pinned <= MAX_PINNED : ++plain <= MAX_HISTORY));
+}
 
 // Form fields that change what gets generated, named the way the form labels them.
 const SETTING_LABELS = {
@@ -114,6 +120,16 @@ const srdAtCR = n => {
     return srdByCR.get(n);
 };
 
+const srdDetails = new Map();
+const srdDetail = index => {
+    if (!srdDetails.has(index)) {
+        srdDetails.set(index, fetch(`${D5E}/monsters/${index}`)
+            .then(r => { if (!r.ok) throw new Error(`SRD API ${r.status}`); return r.json(); })
+            .catch(e => { srdDetails.delete(index); throw e; }));
+    }
+    return srdDetails.get(index);
+};
+
 // Returns a copy of obj with the value at path (["encounterBuilder", "monsters", 0, "tactics"]) replaced.
 function setIn(obj, [key, ...rest], value) {
     const copy = Array.isArray(obj) ? [...obj] : { ...obj };
@@ -131,7 +147,7 @@ function loadSaved() {
         return {
             form: { ...DEFAULT_FORM, ...(saved.form || {}) },
             result: saved.result?.data ? saved.result : null,
-            history: Array.isArray(saved.history) ? saved.history.filter(h => h?.data).slice(0, MAX_HISTORY) : [],
+            history: Array.isArray(saved.history) ? trimHistory(saved.history.filter(h => h?.data)) : [],
         };
     } catch {
         return null;
@@ -222,11 +238,39 @@ function describeError(e) {
     if (e.status === 400) {
         return { title: "Something in the form was rejected", detail: e.serverMessage || "Check the fields and try again.", retry: false };
     }
-    return { title: "Generation failed", detail: e.serverMessage || e.message || "Something went wrong. Try again.", retry: true };
+    return {
+        title: e.status >= 500 ? "The Session Forge server hit an error" : "Generation failed",
+        detail: e.serverMessage || e.message || "Something went wrong. Try again.", retry: true,
+    };
 }
 
 // "Goblins" → "goblin", "Wolves" stays close enough to "wolf"'s prefix for an equality check to fail safely.
 const singularName = name => String(name ?? "").toLowerCase().trim().replace(/(?<=\w)(es|s)$/, "");
+
+// "Skeleton" → "Skeletons", "Dire Wolf" → "Dire Wolves", "Mummy" → "Mummies". Names that already read as a group stay.
+const IRREGULAR_PLURALS = { wolf: "wolves", werewolf: "werewolves", dwarf: "dwarves", elf: "elves", thief: "thieves", mouse: "mice", merfolk: "merfolk", lizardfolk: "lizardfolk", sahuagin: "sahuagin" };
+function pluralName(name) {
+    const s = String(name ?? "").trim();
+    if (!s || /[,(]|\b(swarm|pack|band|flock|of)\b/i.test(s)) return s;
+    const words = s.split(" ");
+    const last = words.pop();
+    const irregular = IRREGULAR_PLURALS[last.toLowerCase()];
+    const plural = irregular ? (last[0] === last[0].toUpperCase() ? irregular[0].toUpperCase() + irregular.slice(1) : irregular)
+        : /(s|x|z|ch|sh)$/i.test(last) ? last + "es"
+        : /[^aeiou]y$/i.test(last) ? last.slice(0, -1) + "ies"
+        : last + "s";
+    return [...words, plural].join(" ");
+}
+// True when two names are the same creature, singular or plural ("Wolf" / "Wolves", "Goblin" / "Goblins").
+function sameCreature(a, b) {
+    const x = String(a ?? "").trim().toLowerCase(), y = String(b ?? "").trim().toLowerCase();
+    if (!x || !y) return false;
+    return x === y || singularName(x) === singularName(y) || pluralName(x).toLowerCase() === y || pluralName(y).toLowerCase() === x;
+}
+
+const acOf = m => (Array.isArray(m?.armor_class) ? m.armor_class[0]?.value : m?.armor_class);
+// "30 ft., fly 60 ft." from the SRD's speed object; flags like hover: true are left out.
+const fmtSpeed = sp => Object.entries(sp || {}).filter(([, v]) => typeof v === "string").map(([k, v]) => (k === "walk" ? v : `${k} ${v}${k === "fly" && sp.hover ? " (hover)" : ""}`)).join(", ");
 
 function findMonsterDetails(monsterDetails, name) {
     if (!monsterDetails?.length || !name) return null;
@@ -264,6 +308,7 @@ const RerollIcon = p => <Icon {...p}><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 
 const ChevronIcon = p => <Icon {...p}><polyline points="6 9 12 15 18 9" /></Icon>;
 const PencilIcon = p => <Icon {...p}><path d="M12 20h9" /><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" /></Icon>;
 const SwapIcon = p => <Icon {...p}><polyline points="17 1 21 5 17 9" /><path d="M3 11V9a4 4 0 0 1 4-4h14" /><polyline points="7 23 3 19 7 15" /><path d="M21 13v2a4 4 0 0 1-4 4H3" /></Icon>;
+const InfoIcon = p => <Icon {...p}><circle cx="12" cy="12" r="10" /><line x1="12" y1="16" x2="12" y2="11" /><line x1="12" y1="8" x2="12.01" y2="8" /></Icon>;
 const AlertIcon = p => <Icon {...p}><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" /></Icon>;
 
 // ─── Form controls ────────────────────────────────────────────────────────────
@@ -405,18 +450,20 @@ function ReadAloud({ text, edit, path }) {
 }
 
 const MAX_GROUP_SIZE = 30;
-function QuantityField({ value, onCommit, label }) {
+const isGroupSize = raw => String(raw).trim() !== "" && Number.isInteger(Number(raw)) && Number(raw) >= 1 && Number(raw) <= MAX_GROUP_SIZE;
+function QuantityField({ value, onCommit, label, onNote, noteId }) {
     const [draft, setDraft] = useState(null);
-    const shown = draft ?? String(value);
-    const commit = raw => {
-        const n = Number(raw);
-        if (Number.isInteger(n) && n >= 1 && n <= MAX_GROUP_SIZE) onCommit(n);
-    };
+    const range = `Use a whole number from 1 to ${MAX_GROUP_SIZE}.`;
     return (
         <input type="number" inputMode="numeric" min={1} max={MAX_GROUP_SIZE} step={1} className="sf-ed sf-ed-num"
-            aria-label={label} value={shown}
-            onChange={e => { setDraft(e.target.value); commit(e.target.value); }}
-            onBlur={() => setDraft(null)} />
+            aria-label={label} aria-describedby={noteId} aria-invalid={draft !== null && !isGroupSize(draft) ? true : undefined}
+            value={draft ?? String(value)}
+            onChange={e => {
+                const v = e.target.value;
+                setDraft(v);
+                if (isGroupSize(v)) { onCommit(Number(v)); onNote(null); } else if (v.trim() !== "") onNote(range);
+            }}
+            onBlur={() => { if (draft !== null && !isGroupSize(draft)) onNote(`${range} Kept at ${value}.`); setDraft(null); }} />
     );
 }
 
@@ -431,6 +478,7 @@ function MonsterSwap({ group, onPick, disabled }) {
     const [picking, setPicking] = useState(null);
     const [pickError, setPickError] = useState(false);
     const [announce, setAnnounce] = useState("");
+    const [info, setInfo] = useState({});
     const toggleRef = useRef(null);
     const cr = crToNum(group.cr);
 
@@ -443,12 +491,22 @@ function MonsterSwap({ group, onPick, disabled }) {
     }, [open, cr, attempt]);
 
     // The group's own creature is never offered back ("Goblin" for "Goblins" would be a swap to the same thing).
-    const self = singularName(group.name);
+    const isSelf = m => sameCreature(m.name, group.name) || (group.statName && sameCreature(m.name, group.statName));
     const q = query.trim().toLowerCase();
     const source = q ? all : atCR;
     const options = Array.isArray(source)
-        ? source.filter(m => singularName(m.name) !== self && (!q || m.name.toLowerCase().includes(q))).slice(0, 12)
+        ? source.filter(m => !isSelf(m) && (!q || m.name.toLowerCase().includes(q))).slice(0, 12)
         : [];
+
+    // Each visible option's CR, type, AC and HP, fetched once typing settles and cached for the pick.
+    const optKey = options.map(o => o.index).join(",");
+    useEffect(() => {
+        if (!open || !optKey) return;
+        let live = true;
+        const t = setTimeout(() => optKey.split(",").forEach(ix =>
+            srdDetail(ix).then(d => live && setInfo(s => (s[ix] ? s : { ...s, [ix]: d })), () => {})), 250);
+        return () => { live = false; clearTimeout(t); };
+    }, [open, optKey]);
 
     const close = () => {
         setOpen(false); setQuery(""); setPickError(false);
@@ -459,9 +517,7 @@ function MonsterSwap({ group, onPick, disabled }) {
     const pick = async m => {
         setPicking(m.index); setPickError(false);
         try {
-            const r = await fetch(`${D5E}/monsters/${m.index}`);
-            if (!r.ok) throw new Error(`SRD API ${r.status}`);
-            const d = await r.json();
+            const d = await srdDetail(m.index);
             const from = group.name;
             onPick(d);
             setAnnounce(`Swapped ${from} for ${d.name}. Its stat block is below.`);
@@ -492,7 +548,7 @@ function MonsterSwap({ group, onPick, disabled }) {
                         placeholder="Search by name, e.g. owlbear" value={query} onChange={e => setQuery(e.target.value)} />
                     <p className="sf-hint">
                         {q ? `SRD monsters matching “${query.trim()}”` : `Other CR ${group.cr} monsters in the SRD`}.
-                        {" "}The quantity stays at {group.quantity || 1}. Esc closes.
+                        {" "}The quantity stays at {group.quantity || 1}.
                     </p>
                     {source === null && <p className="sf-swap-state">Loading the SRD list…</p>}
                     {source === "error" && (
@@ -510,7 +566,10 @@ function MonsterSwap({ group, onPick, disabled }) {
                             {options.map(m => (
                                 <li key={m.index}>
                                     <button type="button" className="sf-swap-opt" onClick={() => pick(m)} disabled={!!picking}>
-                                        {m.name}{picking === m.index && <span className="sf-swap-loading"> · loading…</span>}
+                                        <span className="sf-swap-name">{m.name}{picking === m.index && <span className="sf-swap-loading"> · loading…</span>}</span>
+                                        <span className="sf-swap-stats">
+                                            {info[m.index] ? `CR ${fmtCR(info[m.index].challenge_rating)} · ${info[m.index].type} · AC ${acOf(info[m.index])} · HP ${info[m.index].hit_points}` : "\u00a0"}
+                                        </span>
                                     </button>
                                 </li>
                             ))}
@@ -610,7 +669,7 @@ function StatBlock({ monster }) {
     const ac = Array.isArray(monster.armor_class)
         ? monster.armor_class.map(a => `${a.value}${a.type ? ` (${a.type})` : ""}`).join(", ")
         : monster.armor_class;
-    const speed = Object.entries(monster.speed || {}).map(([k, v]) => `${k} ${v}`).join(", ");
+    const speed = fmtSpeed(monster.speed);
     const abilities = [
         ["STR", monster.strength], ["DEX", monster.dexterity], ["CON", monster.constitution],
         ["INT", monster.intelligence], ["WIS", monster.wisdom], ["CHA", monster.charisma],
@@ -658,9 +717,14 @@ function StatBlock({ monster }) {
 }
 
 // ─── Output: Encounter Builder ────────────────────────────────────────────────
-function EncounterTab({ data, form, monsterDetails, monstersUnavailable, edit, onSwap, onGroupEdit, onRewrite, busy }) {
+function EncounterTab({ data, form, monsterDetails, monstersUnavailable, edit, onSwap, onGroupEdit, busy }) {
+    const uid = useId();
+    // Stat blocks start folded: the group header carries AC, HP and speed. Print always shows them all.
+    const [sbOpen, setSbOpen] = useState(() => new Set());
+    const [qtyNote, setQtyNote] = useState({});
     const eb = data.encounterBuilder;
     if (!eb) return null;
+    const showSB = (i, on) => setSbOpen(s => { const n = new Set(s); (on ?? !n.has(i)) ? n.add(i) : n.delete(i); return n; });
     const E = (...path) => ["encounterBuilder", ...path];
     const roster = rosterXp(eb);
     return (
@@ -678,6 +742,12 @@ function EncounterTab({ data, form, monsterDetails, monstersUnavailable, edit, o
             </Section>
 
             <Section title="Combat roster">
+                {eb.rosterMismatch && (
+                    <p className="sf-notice sf-no-print" role="note">
+                        <AlertIcon size={16} />
+                        <span>You chose {eb.rosterMismatch.sent} creature groups, but the rewrite came back with {eb.rosterMismatch.got}. Rewrite again, or use Undo above to get your roster back.</span>
+                    </p>
+                )}
                 {monstersUnavailable && (
                     <p className="sf-notice" role="note">
                         <AlertIcon size={16} />
@@ -687,13 +757,16 @@ function EncounterTab({ data, form, monsterDetails, monstersUnavailable, edit, o
                 <div className="sf-roster">
                     {eb.monsters?.map((m, i) => {
                         const details = findMonsterDetails(monsterDetails, m.statName ?? m.name);
-                        const reskinned = details && singularName(details.name) !== singularName(m.name);
+                        const reskinned = details && !sameCreature(details.name, m.name);
+                        const speed = details && fmtSpeed(details.speed);
+                        const sbId = `${uid}-sb-${i}`, noteId = `${uid}-qty-${i}`;
                         return (
                             <article key={i} className="sf-monster">
                                 <header className="sf-monster-head">
                                     {edit?.on ? (
                                         <h4 className="sf-h4 sf-group-edit">
-                                            <QuantityField value={m.quantity || 1} label={`${m.name} quantity`} onCommit={n => onGroupEdit(i, { quantity: n })} />
+                                            <QuantityField value={m.quantity || 1} label={`${m.name} quantity`} noteId={noteId}
+                                                onCommit={n => onGroupEdit(i, { quantity: n })} onNote={msg => setQtyNote(o => ({ ...o, [i]: msg }))} />
                                             <span className="sf-group-times" aria-hidden="true">×</span>
                                             <textarea className="sf-ed" rows={1} maxLength={60} aria-label={`Creature group ${i + 1} name`}
                                                 placeholder={details?.name ?? "Creature name"} value={m.name}
@@ -708,20 +781,46 @@ function EncounterTab({ data, form, monsterDetails, monstersUnavailable, edit, o
                                         <span>{((m.xpEach || 0) * (m.quantity || 1)).toLocaleString()} XP</span>
                                     </div>
                                 </header>
+                                {edit?.on && <p id={noteId} className="sf-field-msg" role="status">{qtyNote[i] ?? ""}</p>}
+                                {details && (
+                                    <dl className="sf-quick">
+                                        <div><dt>AC</dt><dd>{acOf(details)}</dd></div>
+                                        <div><dt>HP</dt><dd>{details.hit_points}{details.hit_dice && <span className="sf-quick-sub"> ({details.hit_dice})</span>}</dd></div>
+                                        {speed && <div><dt>Speed</dt><dd>{speed}</dd></div>}
+                                    </dl>
+                                )}
+                                {m.nameMismatch && (
+                                    <p className="sf-notice sf-no-print" role="note">
+                                        <AlertIcon size={16} />
+                                        <span>
+                                            You chose {m.nameMismatch} here, but the rewrite called them {m.name || "something else"}
+                                            {details ? `; they still use ${details.name} stats` : ""}. Rename them in Edit text, or rewrite again.
+                                        </span>
+                                    </p>
+                                )}
                                 {m.swappedFrom && (
                                     <p className="sf-swapped sf-no-print" role="status">
                                         <SwapIcon size={15} />
-                                        <span>
-                                            Swapped in for {m.swappedFrom}. The tactics and flavour below were written for the {m.swappedFrom}.{" "}
-                                            <button type="button" className="sf-link" onClick={onRewrite} disabled={busy}>Rewrite the encounter around these monsters</button>
-                                        </span>
+                                        <span>Swapped in for {m.swappedFrom}. The flavour and tactics below still describe the {m.swappedFrom} until you rewrite the encounter.</span>
                                     </p>
                                 )}
                                 <Ed className="sf-flavor" edit={edit} path={E("monsters", i, "flavor")} value={m.flavor} label={`${m.name} flavour`} />
                                 <Ed className="sf-body" prefix="Tactics." edit={edit} path={E("monsters", i, "tactics")} value={m.tactics} label={`${m.name} tactics`} />
-                                <MonsterSwap group={m} onPick={d => onSwap(i, d)} disabled={busy} />
+                                <div className="sf-monster-tools sf-no-print">
+                                    {details && (
+                                        <button type="button" className="sf-swap-toggle sf-sb-toggle" aria-expanded={sbOpen.has(i)} aria-controls={sbId} onClick={() => showSB(i)}>
+                                            <ChevronIcon size={15} />{sbOpen.has(i) ? "Hide stat block" : "Show stat block"}
+                                        </button>
+                                    )}
+                                    <MonsterSwap group={m} onPick={d => { onSwap(i, d); showSB(i, true); }} disabled={busy} />
+                                </div>
                                 {details
-                                    ? <>{reskinned && <p className="sf-uses-stats">Uses {details.name} stats</p>}<StatBlock monster={details} /></>
+                                    ? (
+                                        <div id={sbId} className={`sf-sb-wrap${sbOpen.has(i) ? "" : " is-folded"}`}>
+                                            {reskinned && <p className="sf-uses-stats">Uses {details.name} stats</p>}
+                                            <StatBlock monster={details} />
+                                        </div>
+                                    )
                                     : !monstersUnavailable && <p className="sf-hint sf-no-print">No SRD stat block was fetched for this creature. Swap it for an SRD monster to get one.</p>}
                             </article>
                         );
@@ -797,7 +896,7 @@ function GenerationStatus({ mode, stage, elapsed, hasResult }) {
             </ol>
             <p className="sf-hint">
                 {hasResult
-                    ? "This can take a minute. The current session stays on screen until the new one is ready, and you can go back to it afterwards."
+                    ? "This can take a minute. The current session stays on screen until the new one is ready."
                     : "Writing a full session can take a minute."}
             </p>
         </div>
@@ -805,21 +904,23 @@ function GenerationStatus({ mode, stage, elapsed, hasResult }) {
 }
 
 // Sessions replaced by a forge, re-roll or clear. Opening one swaps it with the session on screen.
-function HistoryList({ items, current, onRestore, busy, defaultOpen, id }) {
+function HistoryList({ items, current, onRestore, onRemove, busy, defaultOpen, id }) {
     // With an id, the list is a panel opened by a toggle elsewhere; otherwise it carries its own disclosure.
     const Wrap = id ? "div" : "details";
+    // Removing is two clicks on the same button: "Remove", then "Remove for good".
+    const [confirming, setConfirming] = useState(null);
     return (
         <Wrap id={id} className="sf-history sf-no-print" open={!id && defaultOpen ? true : undefined}>
             {!id && <summary>Earlier sessions ({items.length})</summary>}
             <p className="sf-hint">
-                Opening one swaps it with the session on screen, so nothing is lost. The last {MAX_HISTORY} are kept in this browser.
+                Opening one swaps it with the session on screen, so nothing is lost. The last {MAX_HISTORY} are kept in this browser; sessions you edited stay until you remove them.
             </p>
             <ul>
                 {items.map((h, i) => {
                     // A title shared with the session on screen or another entry needs its encounter or hook to tell it apart.
                     const detail = versionDetail(h, [current, ...items]);
                     return (
-                        <li key={`${h.savedAt}-${i}`}>
+                        <li key={`${h.savedAt}-${i}`} className="sf-history-row">
                             <button type="button" className="sf-history-item" onClick={() => onRestore(i)} disabled={busy}>
                                 <span className="sf-history-title">{titleOf(h)}</span>
                                 {detail?.map(d => (
@@ -831,7 +932,16 @@ function HistoryList({ items, current, onRestore, busy, defaultOpen, id }) {
                                     {[h.form?.difficulty, h.form?.environment, REPLACED_NOTE[h.replacedBy]].filter(Boolean).join(" · ")}
                                     {h.savedAt && <> · <time dateTime={h.savedAt} title={fmtWhen(h.savedAt)}>{fmtAgo(h.savedAt)}</time></>}
                                 </span>
+                                {h.edited && <span className="sf-history-pin">Edited, kept until you remove it</span>}
                             </button>
+                            {h.edited && onRemove && (
+                                <button type="button" className={`sf-history-remove${confirming === i ? " is-confirm" : ""}`} disabled={busy}
+                                    aria-label={confirming === i ? `Remove “${titleOf(h)}” for good` : `Remove “${titleOf(h)}”`}
+                                    onClick={() => { if (confirming === i) { setConfirming(null); onRemove(i); } else setConfirming(i); }}
+                                    onBlur={() => setConfirming(c => (c === i ? null : c))}>
+                                    {confirming === i ? "Remove for good" : "Remove"}
+                                </button>
+                            )}
                         </li>
                     );
                 })}
@@ -912,7 +1022,7 @@ export default function SessionForge() {
         window.addEventListener("beforeprint", leave);
         return () => window.removeEventListener("beforeprint", leave);
     }, [editing]);
-    const editText = (path, value) => setResult(r => (r ? { ...r, data: setIn(r.data, path, value) } : r));
+    const editText = (path, value) => setResult(r => (r ? { ...r, data: setIn(r.data, path, value), edited: true } : r));
     // Swapping keeps the group's quantity and role; its tactics stay until the encounter is rewritten around the roster.
     const editGroup = (i, change) => setResult(r => {
         const eb = r.data.encounterBuilder;
@@ -922,20 +1032,24 @@ export default function SessionForge() {
             if ("name" in change) {
                 next.statName = g.statName ?? g.name;
                 if (singularName(change.name) === singularName(next.statName)) delete next.statName;
+                delete next.nameMismatch;
             }
             return next;
         });
-        return { ...r, data: { ...r.data, encounterBuilder: { ...eb, monsters } } };
+        return { ...r, data: { ...r.data, encounterBuilder: { ...eb, monsters } }, edited: true };
     });
     const swapMonster = (i, d) => setResult(r => {
         const eb = r.data.encounterBuilder;
         const old = eb.monsters[i];
         const from = old.swappedFrom ?? old.name;
-        const group = { ...old, name: d.name, cr: String(fmtCR(d.challenge_rating)), xpEach: d.xp ?? old.xpEach, swappedFrom: from };
-        delete group.statName;
-        if (from === d.name) delete group.swappedFrom;
+        // A group of several reads as a plural ("4 × Skeletons"); statName keeps it linked to the SRD creature.
+        const name = (old.quantity || 1) > 1 ? pluralName(d.name) : d.name;
+        const group = { ...old, name, cr: String(fmtCR(d.challenge_rating)), xpEach: d.xp ?? old.xpEach, swappedFrom: from };
+        delete group.statName; delete group.nameMismatch;
+        if (name !== d.name) group.statName = d.name;
+        if (sameCreature(from, d.name)) delete group.swappedFrom;
         const monsters = eb.monsters.map((m, j) => (j === i ? group : m));
-        return { ...r, data: { ...r.data, encounterBuilder: { ...eb, monsters } }, monsters: [...(r.monsters ?? []).filter(m => m.index !== d.index), d] };
+        return { ...r, data: { ...r.data, encounterBuilder: { ...eb, monsters } }, monsters: [...(r.monsters ?? []).filter(m => m.index !== d.index), d], edited: true };
     });
     const toggleClass = cls => setForm(f => ({
         ...f,
@@ -970,11 +1084,10 @@ export default function SessionForge() {
             }
             setStage("writing");
             // The server builds the prompt from these fields; only short monster summaries are sent.
-            const acOf = m => (Array.isArray(m?.armor_class) ? m.armor_class[0]?.value : m?.armor_class);
             const monsterSummaries = roster
                 ? roster.map(({ g, d }) => {
                     const name = (g.name || d?.name || "Creature").trim();
-                    const reskin = d && singularName(d.name) !== singularName(name) ? ` (${d.name} stats)` : "";
+                    const reskin = d && !sameCreature(d.name, name) ? ` (${d.name} stats)` : "";
                     return { name: name.slice(0, 80 - reskin.length) + reskin, cr: d ? d.challenge_rating : crToNum(g.cr), hp: d?.hit_points, ac: acOf(d), quantity: g.quantity || 1 };
                 })
                 : monsters.map(m => ({ name: m.name, cr: m.challenge_rating, hp: m.hit_points, ac: acOf(m) }));
@@ -1010,14 +1123,17 @@ export default function SessionForge() {
                     titleRef.current?.focus({ preventScroll: true });
                 });
             } else if (mode === "outline") {
-                setResult({ ...prev, data: { ...prev.data, sessionOutline: data.sessionOutline }, savedAt });
+                setResult({ ...prev, data: { ...prev.data, sessionOutline: data.sessionOutline }, savedAt, edited: false });
                 setTab("session");
             } else {
                 let encounterBuilder = data.encounterBuilder;
                 if (roster && Array.isArray(encounterBuilder?.monsters)) {
                     // The writer may echo "(Goblin stats)" or keep the reskinned name; either way, re-link each group to its stats.
+                    const got = encounterBuilder.monsters.length;
                     encounterBuilder = {
                         ...encounterBuilder,
+                        // The writer was told to keep the roster; if it didn't, say so rather than quietly accept it.
+                        ...(got !== roster.length && { rosterMismatch: { sent: roster.length, got } }),
                         monsters: encounterBuilder.monsters.map((m, j) => {
                             const name = String(m.name ?? "").replace(/\s*\([^)]*\bstats\)\s*$/i, "");
                             const found = findMonsterDetails(monsters, name);
@@ -1027,15 +1143,16 @@ export default function SessionForge() {
                             const kept = roster[j]?.g;
                             const stats = src ? { xpEach: src.xp ?? m.xpEach, cr: String(fmtCR(src.challenge_rating)) }
                                 : kept ? { xpEach: kept.xpEach ?? m.xpEach, cr: kept.cr ?? m.cr } : {};
-                            return { ...m, name, ...linked, ...stats };
+                            const mismatch = kept && !sameCreature(name, kept.name) && !(src && sameCreature(name, src.name));
+                            return { ...m, name, ...linked, ...stats, ...(mismatch && { nameMismatch: kept.name }) };
                         }),
                     };
                 }
-                setResult({ ...prev, data: { ...prev.data, encounterBuilder }, monsters, monstersUnavailable, savedAt });
+                setResult({ ...prev, data: { ...prev.data, encounterBuilder }, monsters, monstersUnavailable, savedAt, edited: false });
                 setTab("encounter");
             }
             if (prev) {
-                setHistory(h => [{ ...prev, replacedBy: kind }, ...h].slice(0, MAX_HISTORY));
+                setHistory(h => trimHistory([{ ...prev, replacedBy: kind }, ...h]));
                 setUndoable({ kind, name: versionName(prev, null) });
             }
             setRestored(false);
@@ -1058,7 +1175,7 @@ export default function SessionForge() {
         delete next.replacedBy;
         setHistory(h => {
             const rest = h.filter((_, j) => j !== i);
-            return (result ? [{ ...result, replacedBy }, ...rest] : rest).slice(0, MAX_HISTORY);
+            return trimHistory(result ? [{ ...result, replacedBy }, ...rest] : rest);
         });
         setResult(next);
         if (!result) setSettingsOpen(false);
@@ -1080,7 +1197,7 @@ export default function SessionForge() {
     };
 
     const clearSession = () => {
-        setHistory(h => [{ ...result, replacedBy: "clear" }, ...h].slice(0, MAX_HISTORY));
+        setHistory(h => trimHistory([{ ...result, replacedBy: "clear" }, ...h]));
         setUndoable({ kind: "clear", name: versionName(result, null) });
         setResult(null);
         setRestored(false);
@@ -1094,6 +1211,9 @@ export default function SessionForge() {
             clearedRef.current?.focus({ preventScroll: true });
         });
     };
+
+    // Removing an entry would leave any Undo pointing at the wrong session, so the offer goes with it.
+    const removeHistory = i => { setHistory(h => h.filter((_, j) => j !== i)); setUndoable(null); };
 
     const onTabKey = e => {
         if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
@@ -1121,8 +1241,8 @@ export default function SessionForge() {
     };
     // Top of each result panel: the re-roll for that half, what it keeps, and its own progress or error.
     const REROLL_COPY = {
-        outline: ["Re-roll outline", "Writes a new hook, acts, NPCs and twist. The encounter stays."],
-        encounter: ["Re-roll encounter", "Picks new monsters and writes a new encounter. The outline stays."],
+        outline: ["Re-roll outline", "New hook, acts, NPCs and twist. The encounter stays."],
+        encounter: ["Re-roll encounter", "New monsters and a new encounter. The outline stays."],
     };
     // Which jobs report in which panel's bar: a rewrite belongs to the encounter.
     const barKinds = {
@@ -1142,7 +1262,7 @@ export default function SessionForge() {
                     <button type="button" className="sf-btn is-accent" onClick={() => generate("encounter", { fixed: true })} disabled={busy}>
                         <SwapIcon size={16} />{loading === "rewrite" ? "Rewriting…" : "Rewrite encounter around these monsters"}
                     </button>
-                    <span className="sf-reroll-hint">Keeps your monsters and quantities, and writes new setup, tactics and read-aloud for them.</span>
+                    <span className="sf-reroll-hint">Keeps your monsters and quantities; writes new setup, tactics and read-aloud.</span>
                 </div>
             )}
             {undoable && barKinds[mode].includes(undoable.kind) && (
@@ -1243,7 +1363,7 @@ export default function SessionForge() {
                         </div>
                     )}
                     {result && historyOpen && history.length > 0 && (
-                        <HistoryList id="sf-history-panel" items={history} current={result} onRestore={restoreHistory} busy={busy} />
+                        <HistoryList id="sf-history-panel" items={history} current={result} onRestore={restoreHistory} onRemove={removeHistory} busy={busy} />
                     )}
                     <div id="sf-settings" className="sf-sheet" hidden={!settingsOpen}>
                     <section className="sf-sheet-sec" aria-labelledby="party-h">
@@ -1284,7 +1404,7 @@ export default function SessionForge() {
                     {/* Right above the forge button: the settings no longer match the session on screen. */}
                     {result && drift.length > 0 && (
                         <p className="sf-drift" role="status">
-                            <AlertIcon size={15} />
+                            <InfoIcon size={15} />
                             <span>
                                 You've changed {drift.length > 3 ? `${drift.length} settings` : `the ${joinList(drift)}`} since this session was forged.
                                 Re-rolls keep the session's original settings; forge a new session to use yours.
@@ -1308,7 +1428,7 @@ export default function SessionForge() {
                                 <AlertIcon size={14} />
                                 <span>{forgeError.title}. Details below.</span>
                             </p>
-                        ) : (
+                        ) : (!result || settingsOpen) && (
                             <p className="sf-forge-note">
                                 {xpBudget.toLocaleString()} XP budget · {form.difficulty} · {form.playerCount} players at level {form.partyLevel}
                             </p>
@@ -1324,7 +1444,7 @@ export default function SessionForge() {
                 {loading && (loading === "all" || !result) && <GenerationStatus mode={loading} stage={stage} elapsed={elapsed} hasResult={!!result} />}
                 {forgeError && <ErrorPanel error={forgeError} onRetry={() => generate(lastMode)} busy={busy} panelRef={errorRef} />}
                 {!result && history.length > 0 && (
-                    <HistoryList items={history} current={null} onRestore={restoreHistory} busy={busy} defaultOpen />
+                    <HistoryList items={history} current={null} onRestore={restoreHistory} onRemove={removeHistory} busy={busy} defaultOpen />
                 )}
 
                 {/* ══ OUTPUT ══ */}
@@ -1370,7 +1490,7 @@ export default function SessionForge() {
                             </div>
                             {editing && (
                                 <p className="sf-edit-hint sf-no-print" role="status">
-                                    Click any text, creature name or number to change it; stat blocks change with Swap monster. Edits save with this session and print as you see them. Re-rolling a half replaces it; your edited version goes to Earlier sessions.
+                                    Click any text, creature name or number to change it. Edits save and print as you see them; if you re-roll, the edited version stays in Earlier sessions.
                                 </p>
                             )}
                         </header>
@@ -1397,8 +1517,7 @@ export default function SessionForge() {
                             {rerollBar("encounter")}
                             <EncounterTab key={result.savedAt + "e"} data={result.data} form={rf}
                                 monsterDetails={result.monsters} monstersUnavailable={result.monstersUnavailable}
-                                edit={{ on: editing, set: editText }} onSwap={swapMonster} onGroupEdit={editGroup} busy={busy}
-                                onRewrite={() => { rerollRefs.encounter.current?.scrollIntoView({ behavior: smooth(), block: "center" }); generate("encounter", { fixed: true }); }} />
+                                edit={{ on: editing, set: editText }} onSwap={swapMonster} onGroupEdit={editGroup} busy={busy} />
                             {panelEnd("encounter")}
                         </div>
                     </article>
@@ -1574,7 +1693,7 @@ html:has(.sf-forge-bar) { scroll-padding-bottom:132px; }
 .sf-title:focus { outline:none; }
 /* Drift: the form no longer matches the session on screen */
 .sf-drift { display:flex; gap:8px; align-items:flex-start; text-align:left; font-size:14px; color:var(--ink-2); }
-.sf-drift .sf-icon { flex:none; margin-top:3px; color:var(--accent); }
+.sf-drift .sf-icon { flex:none; margin-top:3px; color:var(--gold-text); }
 
 /* Earlier sessions: a quiet disclosure under the toolbar, or under the form once the page is empty */
 .sf-history { font-size:14px; text-align:left; }
@@ -1588,6 +1707,13 @@ html:has(.sf-forge-bar) { scroll-padding-bottom:132px; }
 .sf-history-title { font-family:'Cinzel',serif; font-weight:700; overflow-wrap:anywhere; }
 .sf-history-detail { font-style:italic; color:var(--ink-2); overflow-wrap:anywhere; }
 .sf-history-meta { font-size:13px; color:var(--ink-3); }
+.sf-history-row { display:flex; gap:6px; align-items:stretch; }
+.sf-history-row .sf-history-item { flex:1; min-width:0; }
+.sf-history-pin { font-size:13px; font-weight:600; color:var(--gold-text); }
+.sf-history-remove { flex:none; min-height:44px; padding:0 12px; border:1.5px solid var(--line-2); border-radius:8px; background:var(--paper); font:inherit; font-size:13px; font-weight:600; color:var(--ink-2); cursor:pointer; transition:border-color .15s, color .15s, background-color .15s; }
+.sf-history-remove:hover:not(:disabled) { border-color:var(--accent); color:var(--accent); }
+.sf-history-remove.is-confirm { border-color:var(--accent); background:var(--accent-soft); color:var(--accent); }
+.sf-history-remove:disabled { opacity:.55; cursor:progress; }
 
 .sf-btn { display:inline-flex; align-items:center; gap:8px; padding:8px 14px; border-radius:8px; border:1.5px solid var(--line-2); background:var(--paper); color:var(--ink); font:inherit; font-size:14px; font-weight:600; cursor:pointer; transition:border-color .15s, background-color .15s; }
 .sf-btn:hover:not(:disabled) { border-color:var(--ink); background:#f5f0e6; }
@@ -1621,7 +1747,7 @@ html:has(.sf-forge-bar) { scroll-padding-bottom:132px; }
 .sf-head-actions { display:flex; flex-wrap:wrap; justify-content:center; gap:4px 22px; margin-top:10px; }
 .sf-head-actions .sf-print-link { margin-top:0; }
 .sf-print-link.is-on { color:var(--accent); text-decoration-color:currentColor; }
-.sf-edit-hint { max-width:560px; margin:10px auto 0; font-size:13px; color:var(--ink-3); }
+.sf-edit-hint { max-width:62ch; margin:10px auto 0; font-size:13px; color:var(--ink-3); }
 .sf-ed { display:block; width:calc(100% + 12px); margin:-3px -6px; padding:3px 6px; font:inherit; color:inherit; letter-spacing:inherit; text-transform:inherit; text-align:inherit; line-height:inherit; background:rgba(184,150,62,0.09); border:0; border-bottom:1.5px dashed var(--gold); border-radius:4px 4px 0 0; resize:none; field-sizing:content; min-height:1lh; transition:background-color .15s, border-color .15s; }
 .sf-ed:hover { background:rgba(184,150,62,0.15); }
 .sf-ed:focus { outline:none; background:rgba(184,150,62,0.18); border-bottom:2px solid var(--accent); }
@@ -1640,7 +1766,20 @@ html:has(.sf-forge-bar) { scroll-padding-bottom:132px; }
 
 /* Swap a creature group */
 .sf-facts-note { display:block; font-family:'Source Sans 3',sans-serif; font-size:12px; font-weight:600; letter-spacing:0.02em; text-transform:none; color:var(--accent); }
-.sf-swap { margin:12px 0 4px; }
+.sf-swap { margin:0; }
+.sf-monster-tools { display:flex; flex-wrap:wrap; align-items:flex-start; gap:0 22px; margin:10px 0 4px; }
+.sf-monster-tools .sf-swap:has(.sf-swap-panel) { flex-basis:100%; }
+.sf-sb-toggle .sf-icon { transition:transform .2s cubic-bezier(.16,1,.3,1); }
+.sf-sb-toggle[aria-expanded="true"] .sf-icon { transform:rotate(180deg); }
+.sf-sb-wrap.is-folded { display:none; }
+.sf-quick { display:flex; flex-wrap:wrap; gap:2px 22px; margin:2px 0 10px; font-variant-numeric:tabular-nums; }
+.sf-quick div { display:flex; align-items:baseline; gap:6px; }
+.sf-quick dt { font-size:12px; font-weight:700; letter-spacing:0.08em; text-transform:uppercase; color:var(--sb-red); }
+.sf-quick dd { font-family:'Cinzel',serif; font-size:17px; font-weight:700; color:var(--ink); }
+.sf-quick-sub { font-family:'Source Sans 3',sans-serif; font-size:13px; font-weight:400; color:var(--ink-3); }
+.sf-field-msg { margin:4px 0 0; font-size:13px; font-weight:600; color:var(--accent); }
+.sf-field-msg:empty { margin:0; }
+.sf-monster .sf-notice { margin:8px 0; }
 .sf-swap-toggle { display:inline-flex; align-items:center; gap:6px; min-height:32px; padding:0 2px; background:none; border:0; font:inherit; font-size:14px; font-weight:600; color:var(--accent); text-decoration:underline; text-underline-offset:3px; cursor:pointer; }
 .sf-swap-toggle:disabled { opacity:.55; cursor:progress; }
 .sf-sr-only { position:absolute; width:1px; height:1px; margin:-1px; padding:0; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; border:0; }
@@ -1652,12 +1791,14 @@ html:has(.sf-forge-bar) { scroll-padding-bottom:132px; }
 .sf-swap-panel .sf-input { background-color:transparent; }
 .sf-swap-state { margin-top:10px; font-size:14px; color:var(--ink-3); }
 .sf-swap-state.is-error { color:#6e1a10; }
-.sf-swap-list { list-style:none; display:grid; grid-template-columns:repeat(auto-fill,minmax(180px,1fr)); gap:2px 16px; margin-top:10px; }
-.sf-swap-opt { width:100%; min-height:36px; padding:4px 2px; text-align:left; background:none; border:0; border-bottom:1px solid var(--line); font:inherit; font-size:15px; color:var(--ink); cursor:pointer; }
+.sf-swap-list { list-style:none; display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:2px 18px; margin-top:10px; }
+.sf-swap-opt { display:flex; flex-direction:column; gap:1px; width:100%; min-height:44px; padding:5px 2px; text-align:left; background:none; border:0; border-bottom:1px solid var(--line); font:inherit; font-size:15px; color:var(--ink); cursor:pointer; }
 .sf-swap-opt:hover:not(:disabled) { color:var(--accent); border-bottom-color:var(--accent); }
 .sf-swap-opt:disabled { cursor:progress; color:var(--ink-3); }
 .sf-swap-loading { color:var(--ink-3); font-size:13px; }
-.sf-swapped { display:flex; gap:8px; align-items:flex-start; margin:10px 0; padding:10px 12px; border-left:3px solid var(--gold); background:rgba(184,150,62,0.08); font-size:14px; color:var(--ink-2); }
+.sf-swap-stats { min-height:1.35em; font-size:13px; color:var(--ink-3); font-variant-numeric:tabular-nums; }
+.sf-swap-opt:hover:not(:disabled) .sf-swap-stats { color:var(--ink-2); }
+.sf-swapped { display:flex; gap:8px; align-items:flex-start; margin:10px 0; padding:10px 12px; border:1px solid rgba(184,150,62,0.45); border-radius:8px; background:rgba(184,150,62,0.08); font-size:14px; color:var(--ink-2); }
 .sf-swapped .sf-icon { flex:none; margin-top:3px; color:var(--gold-text); }
 /* Panel end: a gold rule closes the half, then its re-roll and the way to the other half */
 .sf-panel-end { margin-top:40px; }
@@ -1771,6 +1912,7 @@ html:has(.sf-forge-bar) { scroll-padding-bottom:132px; }
   .sf-statblock, .sf-monster, .sf-npc, .sf-readaloud { break-inside:avoid; }
   .sf-h3, .sf-h4 { break-after:avoid; }
   .sf-reveal > *, .sf-title-rule { animation:none !important; }
+  .sf-sb-wrap.is-folded { display:block !important; }
   .sf-ed { background:none !important; border:0 !important; padding:0 !important; margin:0 !important; width:100% !important; resize:none; transition:none !important; }
   .is-editing > .sf-runin { display:inline; margin:0; }
 }
