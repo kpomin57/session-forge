@@ -2,7 +2,7 @@
 import { flushSync } from "react-dom";
 import {
     CLASSES, DIFFICULTIES, ENVIRONMENTS, THEMES, TONES, VILLAIN_TYPES,
-    MAX_PLAYERS, MAX_TEXT_LENGTH, computeXpBudget,
+    MAX_PLAYERS, MAX_TEXT_LENGTH, XP_THRESHOLDS, computeXpBudget,
 } from "../shared/dnd.js";
 
 // ─── Data Tables ──────────────────────────────────────────────────────────────
@@ -136,6 +136,30 @@ function setIn(obj, [key, ...rest], value) {
     copy[key] = rest.length ? setIn(obj?.[key] ?? {}, rest, value) : value;
     return copy;
 }
+
+// DMG 2014 encounter multipliers by creature count; small parties step up a band, large ones step down.
+const MULTIPLIER_STEPS = [0.5, 1, 1.5, 2, 2.5, 3, 4, 5];
+function encounterMultiplier(count, players) {
+    let i = count <= 1 ? 1 : count === 2 ? 2 : count <= 6 ? 3 : count <= 10 ? 4 : count <= 14 ? 5 : 6;
+    if (players < 3) i += 1;
+    else if (players >= 6) i -= 1;
+    return MULTIPLIER_STEPS[Math.max(0, Math.min(MULTIPLIER_STEPS.length - 1, i))];
+}
+// The band the roster lands in once the multiplier is applied, or null when there is nothing to judge.
+function playsAs(eb, form) {
+    const groups = eb?.monsters ?? [];
+    const count = groups.reduce((n, m) => n + (m.quantity || 1), 0);
+    if (!count || !form) return null;
+    const players = form.playerCount || 1;
+    const lvl = Math.min(20, Math.max(1, form.partyLevel || 1));
+    const mult = encounterMultiplier(count, players);
+    const adjusted = Math.round(rosterXp(eb) * mult);
+    const band = [...DIFFICULTIES].reverse().find(d => adjusted >= XP_THRESHOLDS[lvl][d.toLowerCase()] * players) ?? "Trivial";
+    return { band, mult, count, adjusted };
+}
+// Groups the rewrite didn't keep, or that changed since; any of these means the roster is worth rewriting around.
+const rosterNeedsRewrite = eb => !!eb && (!!eb.rosterMismatch || (eb.monsters ?? []).some(m => m.swappedFrom || m.nameMismatch || m.resized));
+const rosterMisses = eb => (eb?.monsters ?? []).filter(m => m.nameMismatch).length + (eb?.rosterMismatch ? 1 : 0);
 
 const rosterXp = eb => (eb?.monsters ?? []).reduce((sum, m) => sum + (m.xpEach || 0) * (m.quantity || 1), 0);
 
@@ -369,8 +393,8 @@ function DifficultyPicker({ value, onChange, form }) {
                 <summary>How is the XP budget worked out?</summary>
                 <p>
                     Each difficulty has a per-character XP threshold for the party's level, taken from the 2014 Dungeon Master's Guide.
-                    Session Forge multiplies it by the number of players. It doesn't apply the DMG's group-size multiplier, so
-                    swarms of weak monsters will play harder than the budget suggests.
+                    Session Forge multiplies it by the number of players. Many weak monsters play harder than their XP suggests, so
+                    the encounter also shows what it plays as once the DMG's group-size multiplier is applied.
                 </p>
             </details>
         </fieldset>
@@ -727,13 +751,25 @@ function EncounterTab({ data, form, monsterDetails, monstersUnavailable, edit, o
     const showSB = (i, on) => setSbOpen(s => { const n = new Set(s); (on ?? !n.has(i)) ? n.add(i) : n.delete(i); return n; });
     const E = (...path) => ["encounterBuilder", ...path];
     const roster = rosterXp(eb);
+    const plays = playsAs(eb, form);
     return (
         <div className="sf-reveal">
             <Ed as="h3" className="sf-encounter-title" edit={edit} path={E("title")} value={eb.title} label="Encounter title" />
             <dl className="sf-facts">
                 <div><dt>XP budget</dt><dd>{eb.totalXp?.toLocaleString()} XP</dd></div>
-                <div><dt>Difficulty</dt><dd style={{ color: DIFF_COLORS[form.difficulty] }}>{form.difficulty}</dd></div>
                 <div><dt>Roster XP</dt><dd>{roster.toLocaleString()} XP{eb.totalXp > 0 && roster > eb.totalXp * 1.25 && <span className="sf-facts-note">over budget</span>}{eb.totalXp > 0 && roster < eb.totalXp * 0.75 && <span className="sf-facts-note">under budget</span>}</dd></div>
+                <div><dt>Difficulty</dt><dd style={{ color: DIFF_COLORS[form.difficulty] }}>{form.difficulty}</dd></div>
+                {plays && (
+                    <div>
+                        <dt>Plays as</dt>
+                        <dd style={{ color: DIFF_COLORS[plays.band] ?? "var(--ink-2)" }}>
+                            {plays.band}
+                            <span className={"sf-facts-note" + (plays.band === form.difficulty ? " is-quiet" : "")}>
+                                {plays.count} {plays.count === 1 ? "creature" : "creatures"} ×{plays.mult} = {plays.adjusted.toLocaleString()} XP
+                            </span>
+                        </dd>
+                    </div>
+                )}
             </dl>
 
             <Section title="Setup">
@@ -745,7 +781,7 @@ function EncounterTab({ data, form, monsterDetails, monstersUnavailable, edit, o
                 {eb.rosterMismatch && (
                     <p className="sf-notice sf-no-print" role="note">
                         <AlertIcon size={16} />
-                        <span>You chose {eb.rosterMismatch.sent} creature groups, but the rewrite came back with {eb.rosterMismatch.got}. Rewrite again, or use Undo above to get your roster back.</span>
+                        <span>You chose {eb.rosterMismatch.sent} creature groups, but the rewrite came back with {eb.rosterMismatch.got}. Use Rewrite encounter around these monsters above to try again, or Undo to get your roster back.</span>
                     </p>
                 )}
                 {monstersUnavailable && (
@@ -794,7 +830,7 @@ function EncounterTab({ data, form, monsterDetails, monstersUnavailable, edit, o
                                         <AlertIcon size={16} />
                                         <span>
                                             You chose {m.nameMismatch} here, but the rewrite called them {m.name || "something else"}
-                                            {details ? `; they still use ${details.name} stats` : ""}. Rename them in Edit text, or rewrite again.
+                                            {details ? `; they still use ${details.name} stats` : ""}. Rename them in Edit text, or use Rewrite encounter around these monsters above to try again.
                                         </span>
                                     </p>
                                 )}
@@ -932,7 +968,7 @@ function HistoryList({ items, current, onRestore, onRemove, busy, defaultOpen, i
                                     {[h.form?.difficulty, h.form?.environment, REPLACED_NOTE[h.replacedBy]].filter(Boolean).join(" · ")}
                                     {h.savedAt && <> · <time dateTime={h.savedAt} title={fmtWhen(h.savedAt)}>{fmtAgo(h.savedAt)}</time></>}
                                 </span>
-                                {h.edited && <span className="sf-history-pin">Edited, kept until you remove it</span>}
+                                {h.edited && <span className="sf-history-pin"><PencilIcon size={13} />Edited, kept until you remove it</span>}
                             </button>
                             {h.edited && onRemove && (
                                 <button type="button" className={`sf-history-remove${confirming === i ? " is-confirm" : ""}`} disabled={busy}
@@ -1034,6 +1070,7 @@ export default function SessionForge() {
                 if (singularName(change.name) === singularName(next.statName)) delete next.statName;
                 delete next.nameMismatch;
             }
+            if ("quantity" in change && change.quantity !== (g.quantity || 1)) next.resized = true;
             return next;
         });
         return { ...r, data: { ...r.data, encounterBuilder: { ...eb, monsters } }, edited: true };
@@ -1229,12 +1266,13 @@ export default function SessionForge() {
     // session leads. It returns to full weight while the settings are open or once they differ from the session's.
     const quietForge = !!result && !settingsOpen && drift.length === 0;
     // Every confirmation offers the same verb. A re-roll you undid offers Redo, its exact opposite.
+    const misses = rosterMisses(result?.data?.encounterBuilder);
     const UNDO_COPY = {
         all: [`Forged a new session. ${undoable?.name} is saved under Earlier sessions.`, "Undo"],
         outline: ["Outline re-rolled.", "Undo"],
         encounter: ["Encounter re-rolled.", "Undo"],
         "undone-outline": ["Previous outline restored.", "Redo"],
-        rewrite: ["Encounter rewritten around your monsters.", "Undo"],
+        rewrite: [misses ? `Encounter rewritten, but ${misses === 1 ? "one change didn't" : `${misses} changes didn't`} follow your roster; see the notes below.` : "Encounter rewritten around your monsters.", "Undo"],
         "undone-rewrite": ["Encounter from before the rewrite restored.", "Redo"],
         "undone-encounter": ["Previous encounter restored.", "Redo"],
         swap: [`Now showing ${undoable?.name}. The version you were reading is under Earlier sessions.`, "Undo"],
@@ -1257,7 +1295,7 @@ export default function SessionForge() {
                 </button>
                 <span className="sf-reroll-hint">{REROLL_COPY[mode][1]}</span>
             </div>
-            {mode === "encounter" && result?.data?.encounterBuilder?.monsters?.some(m => m.swappedFrom) && (
+            {mode === "encounter" && rosterNeedsRewrite(result?.data?.encounterBuilder) && (
                 <div className="sf-rewrite">
                     <button type="button" className="sf-btn is-accent" onClick={() => generate("encounter", { fixed: true })} disabled={busy}>
                         <SwapIcon size={16} />{loading === "rewrite" ? "Rewriting…" : "Rewrite encounter around these monsters"}
@@ -1709,7 +1747,7 @@ html:has(.sf-forge-bar) { scroll-padding-bottom:132px; }
 .sf-history-meta { font-size:13px; color:var(--ink-3); }
 .sf-history-row { display:flex; gap:6px; align-items:stretch; }
 .sf-history-row .sf-history-item { flex:1; min-width:0; }
-.sf-history-pin { font-size:13px; font-weight:600; color:var(--gold-text); }
+.sf-history-pin { display:inline-flex; align-items:center; gap:5px; font-size:13px; font-weight:600; color:var(--gold-text); }
 .sf-history-remove { flex:none; min-height:44px; padding:0 12px; border:1.5px solid var(--line-2); border-radius:8px; background:var(--paper); font:inherit; font-size:13px; font-weight:600; color:var(--ink-2); cursor:pointer; transition:border-color .15s, color .15s, background-color .15s; }
 .sf-history-remove:hover:not(:disabled) { border-color:var(--accent); color:var(--accent); }
 .sf-history-remove.is-confirm { border-color:var(--accent); background:var(--accent-soft); color:var(--accent); }
@@ -1765,6 +1803,7 @@ html:has(.sf-forge-bar) { scroll-padding-bottom:132px; }
 .sf-list li.is-editing + li.is-editing { margin-top:8px; }
 
 /* Swap a creature group */
+.sf-facts-note.is-quiet { color:var(--ink-3); font-weight:400; }
 .sf-facts-note { display:block; font-family:'Source Sans 3',sans-serif; font-size:12px; font-weight:600; letter-spacing:0.02em; text-transform:none; color:var(--accent); }
 .sf-swap { margin:0; }
 .sf-monster-tools { display:flex; flex-wrap:wrap; align-items:flex-start; gap:0 22px; margin:10px 0 4px; }
@@ -1775,7 +1814,7 @@ html:has(.sf-forge-bar) { scroll-padding-bottom:132px; }
 .sf-quick { display:flex; flex-wrap:wrap; gap:2px 22px; margin:2px 0 10px; font-variant-numeric:tabular-nums; }
 .sf-quick div { display:flex; align-items:baseline; gap:6px; }
 .sf-quick dt { font-size:12px; font-weight:700; letter-spacing:0.08em; text-transform:uppercase; color:var(--sb-red); }
-.sf-quick dd { font-family:'Cinzel',serif; font-size:17px; font-weight:700; color:var(--ink); }
+.sf-quick dd { font-size:16px; font-weight:600; color:var(--ink); }
 .sf-quick-sub { font-family:'Source Sans 3',sans-serif; font-size:13px; font-weight:400; color:var(--ink-3); }
 .sf-field-msg { margin:4px 0 0; font-size:13px; font-weight:600; color:var(--accent); }
 .sf-field-msg:empty { margin:0; }
@@ -1825,7 +1864,7 @@ html:has(.sf-forge-bar) { scroll-padding-bottom:132px; }
 .sf-section:first-child { margin-top:0; }
 .sf-h3 { font-family:'Cinzel',serif; font-size:18px; font-weight:700; color:var(--accent); letter-spacing:0.02em; line-height:1.3; padding-bottom:6px; margin-bottom:12px; border-bottom:1px solid var(--line-2); }
 .sf-h4 { font-family:'Cinzel',serif; font-size:16px; font-weight:700; color:var(--ink); line-height:1.3; }
-.sf-body { max-width:70ch; color:var(--ink); }
+.sf-body { max-width:70ch; color:var(--ink); text-wrap:pretty; }
 .sf-body + .sf-body { margin-top:10px; }
 .sf-runin { font-weight:700; font-style:normal; }
 .sf-keymoment { margin-top:10px; color:var(--ink-2); font-style:italic; max-width:70ch; text-wrap:pretty; }
@@ -1861,7 +1900,7 @@ html:has(.sf-forge-bar) { scroll-padding-bottom:132px; }
 .sf-monster-head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:4px 16px; margin-bottom:6px; }
 .sf-monster-meta { display:flex; flex-wrap:wrap; font-size:14px; color:var(--ink-2); font-variant-numeric:tabular-nums; }
 .sf-monster-meta span + span::before { content:"·"; margin:0 8px; color:var(--line-2); }
-.sf-flavor { font-style:italic; color:var(--ink-2); margin-bottom:8px; max-width:70ch; }
+.sf-flavor { font-style:italic; color:var(--ink-2); margin-bottom:8px; max-width:70ch; text-wrap:pretty; }
 
 .sf-list { padding-left:20px; display:grid; gap:6px; max-width:70ch; }
 .sf-list li::marker { color:var(--accent); }
